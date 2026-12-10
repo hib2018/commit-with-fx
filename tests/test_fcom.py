@@ -1,4 +1,6 @@
+import json
 import os
+import select
 from pathlib import Path
 import subprocess
 import tempfile
@@ -34,6 +36,67 @@ class FcomTest(unittest.TestCase):
         result = call('git', *args, cwd=self.repo, env=self.env)
         self.assertEqual(result.returncode, 0, result.stderr)
         return result.stdout.strip()
+
+    def start_json_plan(self):
+        (self.repo / 'one.txt').write_text('new\n')
+        (self.repo / 'two.txt').write_text('untracked\n')
+        child = subprocess.Popen([str(ROOT / 'fcom'), '--json-stdio'], cwd=self.repo,
+                                 env=self.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE, text=True)
+
+        def cleanup():
+            if child.poll() is None:
+                child.kill()
+            child.communicate()
+
+        self.addCleanup(cleanup)
+        self.assertTrue(select.select([child.stdout], [], [], 10)[0], 'timed out waiting for plan')
+        plan = json.loads(child.stdout.readline())
+        self.assertEqual(plan['event'], 'plan')
+        self.assertEqual(self.git('log', '-1', '--format=%s'), 'initial')
+        self.assertEqual(plan['commits'][0], {
+            'message': 'feat: first',
+            'files': [{'path': 'one.txt', 'binary': False, 'added': 1, 'removed': 1}],
+        })
+        return child, plan
+
+    def test_json_plan_commits_only_after_matching_approval(self):
+        child, plan = self.start_json_plan()
+        stdout, stderr = child.communicate(json.dumps({'action': 'approve', 'plan_id': plan['plan_id']}) + '\n', timeout=10)
+        self.assertEqual(child.returncode, 0, stderr)
+        self.assertEqual(json.loads(stdout), {'event': 'result', 'status': 'committed'})
+        self.assertEqual(self.git('log', '-2', '--format=%s').splitlines(), ['docs: second', 'feat: first'])
+
+    def test_json_cancel_eof_and_invalid_approval_do_not_commit(self):
+        for payload, event in [('{"action":"cancel"}\n', 'result'), ('', 'result'),
+                               ('{"action":"approve","plan_id":"wrong"}\n', 'error'),
+                               ('not JSON\n', 'error')]:
+            with self.subTest(payload=payload):
+                child, _ = self.start_json_plan()
+                stdout, stderr = child.communicate(payload, timeout=10)
+                self.assertEqual(child.returncode, int(event == 'error'), stderr)
+                data = json.loads(stdout)
+                self.assertEqual(data['event'], event)
+                if event == 'result':
+                    self.assertEqual(data['status'], 'cancelled')
+                self.assertEqual(self.git('log', '-1', '--format=%s'), 'initial')
+
+    def test_json_approval_rechecks_changed_worktree(self):
+        child, plan = self.start_json_plan()
+        (self.repo / 'one.txt').write_text('changed after review\n')
+        stdout, stderr = child.communicate(json.dumps({'action': 'approve', 'plan_id': plan['plan_id']}) + '\n', timeout=10)
+        self.assertEqual(child.returncode, 1, stderr)
+        self.assertEqual(json.loads(stdout)['event'], 'error')
+        self.assertIn('changed during confirmation', stderr)
+        self.assertEqual(self.git('log', '-1', '--format=%s'), 'initial')
+
+    def test_json_no_changes_does_not_generate_a_plan(self):
+        fx = self.bin / 'fx'
+        fx.unlink()
+        result = call(str(ROOT / 'fcom'), '--json-stdio', cwd=self.repo, env=self.env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), {'event': 'result', 'status': 'no_changes'})
+        self.assertEqual(result.stderr, '')
 
     def test_split_including_staged_and_untracked(self):
         (self.repo / 'one.txt').write_text('new\n')
