@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -107,7 +108,8 @@ def units_from_diff(diff, names):
 
 def main():
     all_trees = sys.argv[1:] == ['--tree', 'all']
-    if sys.argv[1:] and not all_trees:
+    json_stdio = sys.argv[1:] == ['--json-stdio']
+    if sys.argv[1:] and not (all_trees or json_stdio):
         raise Stop('Usage: fcom [--tree all] (configure with fcom-config)')
     original = Path.cwd()
     roots = [original]
@@ -131,14 +133,21 @@ def main():
                         continue
                     print(f'\nWorktree: {root}', flush=True)
                 directory = stack.enter_context(tempfile.TemporaryDirectory(prefix='fcom-'))
-                item = prepare_worktree(directory, len(commits))
+                item = prepare_worktree(directory, len(commits), json_stdio=json_stdio)
                 if item is not None:
                     prepared.append(item)
                     commits.extend(item[1])
             if not commits:
-                print('No changes to commit.')
+                if json_stdio:
+                    emit('result', status='no_changes')
+                else:
+                    print('No changes to commit.')
                 return
-            if not approve(commits):
+            if json_stdio:
+                if not approve_json(summarize(commits, prepared[0][2])):
+                    emit('result', status='cancelled')
+                    return
+            elif not approve(commits):
                 return
             # Check every worktree before creating the first commit.
             for root, plan, units, trees, env, before, head in prepared:
@@ -146,12 +155,14 @@ def main():
                 if fingerprint(root) != before or git('rev-parse', 'HEAD').strip() != head:
                     raise Stop('The repository changed during confirmation. No commits were made.')
             for item in prepared:
-                commit_worktree(*item)
+                commit_worktree(*item, json_stdio=json_stdio)
+            if json_stdio:
+                emit('result', status='committed')
     finally:
         os.chdir(original)
 
 
-def prepare_worktree(directory, offset):
+def prepare_worktree(directory, offset, *, json_stdio=False):
     root = Path(os.fsdecode(git('rev-parse', '--show-toplevel').strip()))
     os.chdir(root)
     for state in ('MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge', 'rebase-apply'):
@@ -243,9 +254,20 @@ def prepare_worktree(directory, offset):
     if git('write-tree', env=env).strip() != trees[-1]:
         raise Stop('The plan does not cover the full diff. No commits were made.')
     git('read-tree', 'HEAD', env=env)
-    print('\nPlanned commits:')
-    for i, commit in enumerate(plan, offset + 1):
-        print(f"\n{i}. {commit['message']}")
+    if not json_stdio:
+        print('\nPlanned commits:')
+        for i, commit in enumerate(summarize(plan, units), offset + 1):
+            print(f"\n{i}. {commit['message']}")
+            for file in commit['files']:
+                label = 'binary' if file['binary'] else f"+{file['added']}/-{file['removed']} lines"
+                display_name = file['path'].replace('\n', '\\n').replace('\r', '\\r')
+                print(f'   {display_name} ({label})')
+    return root, plan, units, trees, env, before, head
+
+
+def summarize(plan, units):
+    summary = []
+    for commit in plan:
         files = {}
         for number in commit['changes']:
             name, patch = units[number - 1]
@@ -259,11 +281,37 @@ def prepare_worktree(directory, offset):
             if files[name] is not None:
                 old_added, old_removed = files[name]
                 files[name] = (old_added + added, old_removed + removed)
-        for name, counts in files.items():
-            label = 'binary' if counts is None else f'+{counts[0]}/-{counts[1]} lines'
-            display_name = name.replace('\n', '\\n').replace('\r', '\\r')
-            print(f'   {display_name} ({label})')
-    return root, plan, units, trees, env, before, head
+        summary.append({'message': commit['message'], 'files': [
+            {'path': name, 'binary': counts is None,
+             'added': counts[0] if counts is not None else None,
+             'removed': counts[1] if counts is not None else None}
+            for name, counts in files.items()
+        ]})
+    return summary
+
+
+def emit(event, **fields):
+    print(json.dumps({'event': event, **fields}), flush=True)
+
+
+def approve_json(summary):
+    plan_id = secrets.token_hex(16)
+    emit('plan', plan_id=plan_id, commits=summary)
+    try:
+        line = sys.stdin.readline(4097)
+    except UnicodeError as exc:
+        raise Stop('Invalid JSON approval. No commits were made.') from exc
+    if not line:
+        return False
+    try:
+        response = json.loads(line) if len(line) <= 4096 and line.endswith('\n') else None
+    except (ValueError, RecursionError):
+        response = None
+    if response == {'action': 'cancel'}:
+        return False
+    if response != {'action': 'approve', 'plan_id': plan_id}:
+        raise Stop('Invalid JSON approval. No commits were made.')
+    return True
 
 
 def approve(plan):
@@ -285,7 +333,7 @@ def approve(plan):
     return True
 
 
-def commit_worktree(root, plan, units, trees, env, before, head):
+def commit_worktree(root, plan, units, trees, env, before, head, *, json_stdio=False):
     os.chdir(root)
     if fingerprint(root) != before or git('rev-parse', 'HEAD').strip() != head:
         raise Stop('The repository changed during confirmation. No commits were made.')
@@ -302,12 +350,15 @@ def commit_worktree(root, plan, units, trees, env, before, head):
     if git('ls-files', '--stage', '-z') != index_hash:
         raise Stop('The original index changed. Commits were created, but the index was not updated.')
     git('read-tree', 'HEAD')
-    print('Done.')
+    if not json_stdio:
+        print('Done.')
 
 
 if __name__ == '__main__':
     try:
         main()
     except (Stop, FileNotFoundError, KeyboardInterrupt) as error:
+        if sys.argv[1:] == ['--json-stdio']:
+            emit('error', message=str(error))
         print(f'fcom: {error}', file=sys.stderr)
         sys.exit(1)
